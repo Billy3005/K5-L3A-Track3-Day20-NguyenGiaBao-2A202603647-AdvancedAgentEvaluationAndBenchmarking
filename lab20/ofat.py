@@ -20,6 +20,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 from eval_runner import run as run_eval  # noqa: E402
+from eval_runner.runner import load_task_ids  # noqa: E402
 
 from .common import REPORTS, RUNS, SLICES, read_jsonl, write_csv  # noqa: E402
 
@@ -35,8 +36,13 @@ def build_ofat_plan(local: dict | None = None, ref: dict | None = None) -> list[
     factor switched from local to ref, in FACTORS order."""
     local = local or {"harness": "team", "simulator": "local", "model": "team"}
     ref = ref or {"harness": "ref", "simulator": "ref", "model": "ref"}
-    # TODO(Block 2.1 – OFAT plan): switch one factor at a time, in FACTORS order
-    raise NotImplementedError("TODO(Block 2.1 – OFAT plan)")
+    config = {factor: local[factor] for factor in FACTORS}
+    plan = [{"run": "Run 0 (Local)", **config, "changed_factor": None}]
+    for index, factor in enumerate(FACTORS, 1):
+        config[factor] = ref[factor]
+        run = f"Run {index}" if index < len(FACTORS) else f"Run {index} (Ref)"
+        plan.append({"run": run, **config, "changed_factor": factor})
+    return plan
 
 
 def validate_ofat_plan(plan: list[dict]) -> list[str]:
@@ -44,14 +50,31 @@ def validate_ofat_plan(plan: list[dict]) -> list[str]:
       * has len(FACTORS) + 1 runs and Run 0 has changed_factor None;
       * between run i-1 and run i EXACTLY one of FACTORS differs, and it equals plan[i]["changed_factor"];
       * every factor is changed exactly once (so the last run differs from Run 0 in every factor)."""
-    # TODO(Block 2.2 – validate plan): detect confounded or incomplete plans
-    raise NotImplementedError("TODO(Block 2.2 – validate plan)")
+    if len(plan) != len(FACTORS) + 1:
+        return [f"expected {len(FACTORS) + 1} runs"]
+    if any(not (set(FACTORS) | {"changed_factor"}) <= run.keys() for run in plan):
+        return ["each run must declare all factors and changed_factor"]
+    problems, changed = [], []
+    if plan[0]["changed_factor"] is not None:
+        problems.append("Run 0 must have changed_factor=None")
+    for index, (before, after) in enumerate(zip(plan, plan[1:]), 1):
+        diff = [factor for factor in FACTORS if before[factor] != after[factor]]
+        if diff != [after["changed_factor"]]:
+            problems.append(f"Run {index} changes {diff}, declared {after['changed_factor']!r}")
+        changed.extend(diff)
+    if sorted(changed) != sorted(FACTORS):
+        problems.append("each factor must change exactly once")
+    return problems
 
 
 def final_attempts(records: list[dict]) -> dict[tuple[str, int], dict]:
     """{(task_id, trial): record of the LAST attempt (highest attempt index)} — earlier attempts are retries."""
-    # TODO(Block 2.3 – final attempts): keep the last attempt of every (task, trial)
-    raise NotImplementedError("TODO(Block 2.3 – final attempts)")
+    final = {}
+    for rec in records:
+        key = (rec["task_id"], rec["trial"])
+        if key not in final or rec["attempt"] > final[key]["attempt"]:
+            final[key] = rec
+    return final
 
 
 def score(records: list[dict]) -> tuple[int, int]:
@@ -68,9 +91,26 @@ def run_ofat(task_ids_file: Path, n_trials: int, budget_per_run: float, out_root
 
     Raise ValueError if the plan is invalid, if any run stopped early (budget), or if the runs do not cover the
     IDENTICAL set of (task_id, trial) pairs (compare the sets from the logs, not only the summaries)."""
-    plan = plan or build_ofat_plan()
-    # TODO(Block 2.4 – run OFAT): run the 4 configs and prove they cover the same (task, trial) pairs
-    raise NotImplementedError("TODO(Block 2.4 – run OFAT)")
+    if plan is None:
+        plan = build_ofat_plan()
+    problems = validate_ofat_plan(plan)
+    if problems:
+        raise ValueError("invalid OFAT plan: " + "; ".join(problems))
+    expected_pairs = {(tid, trial) for tid in load_task_ids(task_ids_file) for trial in range(n_trials)}
+    results = []
+    for index, item in enumerate(plan):
+        cfg = {factor: item[factor] for factor in FACTORS}
+        out_dir = out_root / f"run{index}_h-{cfg['harness']}_s-{cfg['simulator']}_m-{cfg['model']}"
+        summary = run_eval("tau2-bench-retail", task_ids_file, n_trials, budget_per_run, out_dir, **cfg)
+        if summary["stopped_early"]:
+            raise ValueError(f"{item['run']} hit the budget cap")
+        records = read_jsonl(out_dir / "results.jsonl")
+        pairs = set(final_attempts(records))
+        if pairs != expected_pairs:
+            raise ValueError(f"{item['run']} task/trial coverage differs: "
+                             f"{len(expected_pairs - pairs)} missing, {len(pairs - expected_pairs)} unexpected")
+        results.append({**item, "summary": summary, "records": records})
+    return results
 
 
 def attribution_table(results: list[dict], reference: dict) -> list[dict]:
@@ -84,8 +124,36 @@ def attribution_table(results: list[dict], reference: dict) -> list[dict]:
     The residual row carries delta_passes = reference passes - passes_3 (+ delta_pass_1).
     Raise AssertionError if sum(run deltas) != gap (integers!) or if the trials/task_set differ from the reference.
     """
-    # TODO(Block 2.5 – attribution table): pass counts, deltas, gap, reference and residual rows
-    raise NotImplementedError("TODO(Block 2.5 – attribution table)")
+    task_hash = reference["task_set_sha256"]
+    total = reference["trials"]
+    rows = []
+    for result in results:
+        passes, trials = score(result["records"])
+        assert trials == total and result["summary"]["task_set_sha256"] == task_hash, (
+            f"{result['run']} does not match the reference task set and trial count"
+        )
+        row = dict.fromkeys(OFAT_COLUMNS, "")
+        row.update({key: result[key] for key in ("run", *FACTORS, "changed_factor")})
+        row.update(task_set_sha256=task_hash, trials=trials, passes=passes, pass_1=round(passes / trials, 4))
+        if rows:
+            delta = passes - rows[-1]["passes"]
+            row.update(delta_passes=delta, delta_pass_1=round(delta / trials, 4),
+                       attribution=DELTA_NAMES[result["changed_factor"]])
+        rows.append(row)
+    first, last = rows[0]["passes"], rows[-1]["passes"]
+    gap = last - first
+    assert sum(row["delta_passes"] for row in rows[1:]) == gap
+    for name, data in (
+        ("Gap (Run 3 - Run 0)", {"delta_passes": gap, "delta_pass_1": round(gap / total, 4)}),
+        ("Reference (GV)", {**{factor: reference.get("config", {}).get(factor, "") for factor in FACTORS},
+                            "trials": total, "passes": reference["passes"], "pass_1": reference["pass_1"]}),
+        ("Replication residual (Ref - Run 3)",
+         {"delta_passes": reference["passes"] - last, "delta_pass_1": round((reference["passes"] - last) / total, 4)}),
+    ):
+        row = dict.fromkeys(OFAT_COLUMNS, "")
+        row.update(run=name, task_set_sha256=task_hash, **data)
+        rows.append(row)
+    return rows
 
 
 def plot_waterfall(rows: list[dict], path: Path) -> None:
@@ -160,8 +228,26 @@ def commentary(rows: list[dict]) -> str:
       * the replication residual vs the GV reference.
     The grader checks that the largest layer's name (Harness / Simulator / Model) appears in the sentence that
     contains "priority #1"."""
-    # TODO(Block 2.6 – commentary): one paragraph naming the largest layer as priority #1
-    raise NotImplementedError("TODO(Block 2.6 – commentary)")
+    local, final = rows[0], rows[3]
+    layers = rows[1:4]
+    gap, reference, residual = rows[4:]
+    total = local["trials"]
+    gap_passes = gap["delta_passes"]
+    deltas = []
+    for row in layers:
+        name = row["changed_factor"].title()
+        delta = row["delta_passes"]
+        share = f"{delta / gap_passes:+.1%} of the gap" if gap_passes else "share undefined at zero gap"
+        deltas.append(f"{name} {100 * delta / total:+.2f} pp ({share})")
+    largest = max(layers, key=lambda row: abs(row["delta_passes"]))
+    return (
+        f"Run 0 reached {local['pass_1']:.2%} pass^1 and Run 3 reached {final['pass_1']:.2%}, "
+        f"a gap of {100 * gap_passes / total:+.2f} percentage points. "
+        f"The layer contributions were {', '.join(deltas)}. "
+        f"{largest['changed_factor'].title()} had the largest absolute contribution and is priority #1. "
+        f"The GV reference was {reference['pass_1']:.2%}, with a replication residual of "
+        f"{100 * residual['delta_passes'] / total:+.2f} pp ({residual['delta_passes']:+d} passes)."
+    )
 
 
 def run_block2(n_trials: int = 2, budget_per_run: float = 15.0) -> dict:
