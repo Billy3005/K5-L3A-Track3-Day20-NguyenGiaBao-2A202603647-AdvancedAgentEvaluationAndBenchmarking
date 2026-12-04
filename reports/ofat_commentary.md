@@ -1,0 +1,1 @@
+Run 0 reached 43.00% pass^1 and Run 3 reached 90.00%, a gap of +47.00 percentage points. The layer contributions were Harness +24.00 pp (+51.1% of the gap), Simulator +7.00 pp (+14.9% of the gap), Model +16.00 pp (+34.0% of the gap). Harness had the largest absolute contribution and is priority #1. The GV reference was 90.00%, with a replication residual of +0.00 pp (+0 passes).
